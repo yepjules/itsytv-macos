@@ -189,6 +189,12 @@ struct NowPlayingProgress: View {
         .onChange(of: nowPlaying?.isPlaying) { _, _ in
             syncTime()
         }
+        .onChange(of: nowPlaying?.elapsedTime) { _, _ in
+            syncTime()
+        }
+        .onChange(of: nowPlaying?.timestamp) { _, _ in
+            syncTime()
+        }
         .onChange(of: isVisible) { _, visible in
             if visible { syncTime() }
         }
