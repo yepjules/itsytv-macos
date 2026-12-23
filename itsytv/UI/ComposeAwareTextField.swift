@@ -38,6 +38,12 @@ struct ComposeAwareTextField: NSViewRepresentable {
     }
 
     func updateNSView(_ nsView: NSTextField, context: Context) {
+        context.coordinator.parent = self
+        if text.isEmpty && !nsView.stringValue.isEmpty {
+            nsView.stringValue = ""
+            (nsView.currentEditor() as? NSTextView)?.string = ""
+            return
+        }
         // Only update if the field is not currently being edited (avoid fighting the user)
         guard nsView.currentEditor() == nil else { return }
         if nsView.stringValue != text {
@@ -50,7 +56,7 @@ struct ComposeAwareTextField: NSViewRepresentable {
     }
 
     final class Coordinator: NSObject, NSTextFieldDelegate {
-        let parent: ComposeAwareTextField
+        var parent: ComposeAwareTextField
 
         init(_ parent: ComposeAwareTextField) {
             self.parent = parent
@@ -63,11 +69,15 @@ struct ComposeAwareTextField: NSViewRepresentable {
 
             // Extract committed text by excluding the marked (composing) range
             let committed: String
-            if let editor = field.currentEditor() as? NSTextView,
-               let markedRange = editor.markedRange().toRange(in: fullText) {
-                var result = fullText
-                result.removeSubrange(markedRange)
-                committed = result
+            if let editor = field.currentEditor() as? NSTextView {
+                let nsMarkedRange = editor.markedRange()
+                if nsMarkedRange.length > 0, let markedRange = Range(nsMarkedRange, in: fullText) {
+                    var result = fullText
+                    result.removeSubrange(markedRange)
+                    committed = result
+                } else {
+                    committed = fullText
+                }
             } else {
                 committed = fullText
             }
@@ -82,18 +92,5 @@ struct ComposeAwareTextField: NSViewRepresentable {
             }
             return false
         }
-    }
-}
-
-private extension NSRange {
-    /// Convert an `NSRange` to a `Range<String.Index>` within the given string, returning `nil`
-    /// if the range is not found or represents no marked text.
-    func toRange(in string: String) -> Range<String.Index>? {
-        guard location != NSNotFound, length > 0 else { return nil }
-        guard let start = string.utf16.index(string.utf16.startIndex, offsetBy: location, limitedBy: string.utf16.endIndex),
-              let end = string.utf16.index(start, offsetBy: length, limitedBy: string.utf16.endIndex) else {
-            return nil
-        }
-        return start..<end
     }
 }

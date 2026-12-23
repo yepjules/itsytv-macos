@@ -8,12 +8,6 @@ enum DS {
     // MARK: - Colors
 
     enum Colors {
-        static var background: NSColor {
-            NSColor(name: nil) { appearance in
-                appearance.isDark ? NSColor(white: 0.145, alpha: 1) : NSColor(white: 1, alpha: 1)
-            }
-        }
-
         static var foreground: NSColor {
             NSColor(name: nil) { appearance in
                 appearance.isDark ? NSColor(white: 0.985, alpha: 1) : NSColor(white: 0.145, alpha: 1)
@@ -35,12 +29,6 @@ enum DS {
         static var secondary: NSColor {
             NSColor(name: nil) { appearance in
                 appearance.isDark ? NSColor(white: 0.269, alpha: 1) : NSColor(white: 0.97, alpha: 1)
-            }
-        }
-
-        static var secondaryForeground: NSColor {
-            NSColor(name: nil) { appearance in
-                appearance.isDark ? NSColor(white: 0.985, alpha: 1) : NSColor(white: 0.205, alpha: 1)
             }
         }
 
@@ -70,12 +58,6 @@ enum DS {
             NSColor(white: 0.985, alpha: 1)
         }
 
-        static var border: NSColor {
-            NSColor(name: nil) { appearance in
-                appearance.isDark ? NSColor(white: 0.269, alpha: 1) : NSColor(white: 0.922, alpha: 1)
-            }
-        }
-
         static var promoGradientStart: NSColor {
             NSColor(red: 0.30, green: 0.45, blue: 0.95, alpha: 1)
         }
@@ -93,18 +75,12 @@ enum DS {
         static let sm: CGFloat = 8
         static let md: CGFloat = 12
         static let lg: CGFloat = 16
-        static let xl: CGFloat = 24
-        static let xxl: CGFloat = 32
     }
 
     // MARK: - Radius
 
     enum Radius {
-        static let sm: CGFloat = 4
         static let md: CGFloat = 6
-        static let lg: CGFloat = 8
-        static let xl: CGFloat = 12
-        static let full: CGFloat = 9999
     }
 
     // MARK: - Typography
@@ -128,23 +104,6 @@ enum DS {
 extension NSAppearance {
     var isDark: Bool {
         bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
-    }
-}
-
-// MARK: - NSColor convenience
-
-extension NSColor {
-    func resolvedColor(for appearance: NSAppearance? = nil) -> NSColor {
-        let appearance = appearance ?? NSAppearance.current ?? NSApp.effectiveAppearance
-        var resolved = self
-        appearance.performAsCurrentDrawingAppearance {
-            resolved = self.usingColorSpace(.deviceRGB) ?? self
-        }
-        return resolved
-    }
-
-    var cgColorResolved: CGColor {
-        resolvedColor().cgColor
     }
 }
 

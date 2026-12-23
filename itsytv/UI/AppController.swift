@@ -1,6 +1,6 @@
 import AppKit
 import SwiftUI
-import Combine
+import Observation
 import ServiceManagement
 import os.log
 import ObjectiveC
@@ -14,7 +14,7 @@ final class AppController: NSObject, NSMenuDelegate {
     let menu = NSMenu()
     private let manager: AppleTVManager
     private let iconLoader: AppIconLoader
-    private var observation: AnyCancellable?
+    private var isObserving = false
     private var panel: NSPanel?
     private var remoteWindow = RemoteWindow()
     private var keyboardMonitor: Any?
@@ -22,6 +22,10 @@ final class AppController: NSObject, NSMenuDelegate {
     private var keyHold: KeyHold?
     private var alwaysOnTopObserver: NSObjectProtocol?
     private var wakeObserver: NSObjectProtocol?
+
+    private static let pendingOpenTimeout: TimeInterval = 15
+    private var pendingOpen: (target: String, createdAt: Date)?
+    private var pendingOpenTimer: Timer?
 
     init(manager: AppleTVManager, iconLoader: AppIconLoader) {
         self.manager = manager
@@ -37,23 +41,19 @@ final class AppController: NSObject, NSMenuDelegate {
     }
 
     func cleanup() {
-        removeKeyboardMonitor()
-        removeClickOutsideMonitor()
+        isObserving = false
+        clearPendingOpen()
+        teardownPanelObservers()
         manager.stopListeningForNearest()
         if let observer = wakeObserver {
             NSWorkspace.shared.notificationCenter.removeObserver(observer)
             wakeObserver = nil
         }
-        if let observer = alwaysOnTopObserver {
-            NotificationCenter.default.removeObserver(observer)
-            alwaysOnTopObserver = nil
-        }
-        observation?.cancel()
-        observation = nil
         HotkeyManager.shared.unregisterAll()
-        panel?.close()
+        let closingPanel = panel
         panel = nil
         remoteWindow.closed()
+        closingPanel?.close()
     }
 
     private func setupHotkeyHandler() {
@@ -74,9 +74,23 @@ final class AppController: NSObject, NSMenuDelegate {
         panel.map { $0.isVisible && $0.isOnActiveSpace } ?? false
     }
 
-    private var pendingOpenDeviceID: String?
+    private func setPendingOpen(_ target: String) {
+        clearPendingOpen()
+        pendingOpen = (target: target, createdAt: Date())
+        pendingOpenTimer = Timer.scheduledTimer(withTimeInterval: Self.pendingOpenTimeout, repeats: false) { [weak self] _ in
+            self?.clearPendingOpen()
+        }
+    }
+
+    private func clearPendingOpen() {
+        pendingOpen = nil
+        pendingOpenTimer?.invalidate()
+        pendingOpenTimer = nil
+    }
 
     func openRemote(for deviceID: String? = nil) {
+        clearPendingOpen()
+
         let targetID: String?
         if let deviceID {
             targetID = deviceID
@@ -85,38 +99,54 @@ final class AppController: NSObject, NSMenuDelegate {
             targetID = manager.discoveredDevices.first(where: { KeychainStorage.load(for: $0.id) != nil })?.id
         }
         let discoveredCount = manager.discoveredDevices.count
-        log.error("openRemote: targetID=\(targetID ?? "nil", privacy: .public) discoveredCount=\(discoveredCount, privacy: .public)")
+        log.debug("openRemote: targetID=\(targetID ?? "nil") discoveredCount=\(discoveredCount)")
         guard let targetID else {
-            log.error("openRemote: no targetID, returning")
+            log.debug("openRemote: no targetID, returning")
             return
         }
+
+        let matchedDevice = ScriptCommandHelpers.matchDevice(
+            targetID,
+            in: manager.discoveredDevices,
+            id: \.id,
+            name: \.name
+        )
+        let pickID = matchedDevice?.id ?? targetID
 
         // The remote for this device is already up (maybe on another desktop or
         // behind a full-screen app): bring it here instead of reconnecting into
         // a window nobody can see.
-        if remoteWindow.pick(targetID, connectionOpen: manager.connectionStatus != .disconnected) == .bringForward {
-            log.error("openRemote: remote already open, bringing it to the current desktop")
+        if remoteWindow.pick(pickID, connectionOpen: manager.connectionStatus != .disconnected) == .bringForward {
+            log.debug("openRemote: remote already open, bringing it to the current desktop")
             bringPanelHere()
             return
         }
 
-        if let device = manager.discoveredDevices.first(where: { $0.id == targetID }) {
-            log.error("openRemote: device found, connecting")
+        if let device = matchedDevice {
+            log.debug("openRemote: device found, connecting")
             connectAndShow(device)
         } else {
-            log.error("openRemote: device not discovered yet, setting pendingOpenDeviceID")
-            pendingOpenDeviceID = targetID
+            log.debug("openRemote: device not discovered yet, setting pending open target")
+            setPendingOpen(targetID)
         }
     }
 
     private func connectAndShow(_ device: AppleTVDevice) {
+        clearPendingOpen()
         // An open remote stays open and switches to this Apple TV: keep its position
         // for the Apple TV it showed, then it's this one's remote.
+        let switchingDevice = panel != nil && remoteWindow.deviceID != device.id
         if remoteWindow.isOpen, remoteWindow.deviceID != device.id { savePanelPosition() }
         remoteWindow.connecting(to: device.id)
         manager.connect(to: device)
         if KeychainStorage.load(for: device.id) != nil {
             showPanel()
+            if switchingDevice,
+               let panel,
+               let origin = savedPanelOrigin(for: device.id, panelHeight: panel.frame.height),
+               isPointOnScreen(origin, panelSize: panel.frame.size) {
+                panel.setFrameOrigin(origin)
+            }
         }
     }
 
@@ -228,8 +258,7 @@ final class AppController: NSObject, NSMenuDelegate {
         switch ReopenAction.decide(remoteIsOpen: panel?.isVisible == true,
                                    deviceToOpen: deviceToOpen) {
         case .focusRemote:
-            NSApp.activate(ignoringOtherApps: true)
-            panel?.makeKeyAndOrderFront(nil)
+            bringPanelHere()
         case .openRemote(let deviceID):
             updateNearestListening(isOpening: true)
             openRemote(for: deviceID)
@@ -256,33 +285,58 @@ final class AppController: NSObject, NSMenuDelegate {
     }
 
     private func startObserving() {
-        observation = Timer.publish(every: 0.3, on: .main, in: .common)
-            .autoconnect()
-            .sink { [weak self] _ in
-                self?.handleStateChange()
+        isObserving = true
+        observeManager()
+    }
+
+    private func observeManager() {
+        guard isObserving else { return }
+        let box = WeakBox(self)
+        withObservationTracking {
+            _ = manager.connectionStatus
+            _ = manager.discoveredDevices.map(\.id)
+            _ = manager.nearestDeviceID
+        } onChange: {
+            DispatchQueue.main.async {
+                guard let self = box.value, self.isObserving else { return }
+                self.observeManager()
+                self.handleStateChange()
             }
+        }
     }
 
     private var lastKnownStatus: ConnectionStatus = .disconnected
-    private var lastKnownDeviceCount: Int = 0
-    private var hasPairedDevice = false
+    private var lastKnownDeviceIDs: [String] = []
+    private var lastKnownNearestID: String?
     private var pairingItem: PairingMenuItem?
 
     private func handleStateChange() {
         let currentStatus = manager.connectionStatus
-        let currentDeviceCount = manager.discoveredDevices.count
+        let currentDeviceIDs = manager.discoveredDevices.map(\.id)
+        let currentNearestID = manager.nearestDeviceID
 
         // Fulfill pending openRemote when the target device is discovered
-        if let pendingID = pendingOpenDeviceID,
-           let device = manager.discoveredDevices.first(where: { $0.id == pendingID }) {
-            pendingOpenDeviceID = nil
-            connectAndShow(device)
-            return
+        if let pending = pendingOpen {
+            if Date().timeIntervalSince(pending.createdAt) >= Self.pendingOpenTimeout {
+                clearPendingOpen()
+            } else if let device = ScriptCommandHelpers.matchDevice(
+                pending.target,
+                in: manager.discoveredDevices,
+                id: \.id,
+                name: \.name
+            ) {
+                clearPendingOpen()
+                connectAndShow(device)
+                return
+            }
         }
 
-        guard currentStatus != lastKnownStatus || currentDeviceCount != lastKnownDeviceCount else { return }
+        guard currentStatus != lastKnownStatus
+            || currentDeviceIDs != lastKnownDeviceIDs
+            || currentNearestID != lastKnownNearestID else { return }
         lastKnownStatus = currentStatus
-        lastKnownDeviceCount = currentDeviceCount
+        lastKnownDeviceIDs = currentDeviceIDs
+        lastKnownNearestID = currentNearestID
         if currentStatus != .pairing { pairingItem = nil }
         updateNearestListening()
 
@@ -296,7 +350,10 @@ final class AppController: NSObject, NSMenuDelegate {
             } else {
                 rebuildMenu()
             }
-        case .pairing, .localNetworkDenied, .error:
+        case .pairing:
+            dismissPanel(savePosition: false)
+            rebuildMenu()
+        case .localNetworkDenied, .error:
             rebuildMenu()
         case .connected:
             menu.cancelTracking()
@@ -305,7 +362,7 @@ final class AppController: NSObject, NSMenuDelegate {
     }
 
     private var shouldShowItsyhomePromo: Bool {
-        let hasDevices = hasPairedDevice
+        let hasDevices = !KeychainStorage.allPairedDeviceIDs().isEmpty
         let isInstalled: Bool = {
             guard let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: "com.nickustinov.itsyhome") else {
                 return false
@@ -317,6 +374,12 @@ final class AppController: NSObject, NSMenuDelegate {
     }
 
     // MARK: - Menu building
+
+    private enum MenuRowLeading {
+        case none
+        case symbol(String)
+        case checkmark(Bool)
+    }
 
     private func rebuildMenu() {
         menu.removeAllItems()
@@ -330,7 +393,7 @@ final class AppController: NSObject, NSMenuDelegate {
             item.isEnabled = false
             menu.addItem(item)
             // Pairing stays here until the Apple TV shows its PIN – this is the way out if it never does.
-            menu.addItem(createActionItem(title: "Cancel") { [weak self] in
+            menu.addItem(createMenuItem(title: "Cancel") { [weak self] in
                 self?.manager.disconnect()
             })
         case .localNetworkDenied:
@@ -340,10 +403,10 @@ final class AppController: NSObject, NSMenuDelegate {
                 menu.addItem(item)
             }
             menu.addItem(NSMenuItem.separator())
-            menu.addItem(createActionItem(title: "Open Privacy & Security...", symbolName: "hand.raised") {
+            menu.addItem(createMenuItem(title: "Open Privacy & Security...", leading: .symbol("hand.raised")) {
                 SystemSettingsPane.privacySecurity.open()
             })
-            menu.addItem(createActionItem(title: "Cancel") { [weak self] in
+            menu.addItem(createMenuItem(title: "Cancel") { [weak self] in
                 self?.manager.disconnect()
             })
         case .pairing:
@@ -357,7 +420,7 @@ final class AppController: NSObject, NSMenuDelegate {
             errorItem.isEnabled = false
             menu.addItem(errorItem)
             menu.addItem(NSMenuItem.separator())
-            let dismissItem = createActionItem(title: "Dismiss") { [weak self] in
+            let dismissItem = createMenuItem(title: "Dismiss") { [weak self] in
                 self?.manager.disconnect()
             }
             menu.addItem(dismissItem)
@@ -376,9 +439,9 @@ final class AppController: NSObject, NSMenuDelegate {
                 menu.addItem(NSMenuItem.separator())
             }
             #endif
-            let loginItem = createCheckboxItem(
+            let loginItem = createMenuItem(
                 title: "Launch at login",
-                isOn: SMAppService.mainApp.status == .enabled
+                leading: .checkmark(SMAppService.mainApp.status == .enabled)
             ) {
                 do {
                     if SMAppService.mainApp.status == .enabled {
@@ -391,16 +454,16 @@ final class AppController: NSObject, NSMenuDelegate {
                 }
             }
             menu.addItem(loginItem)
-            menu.addItem(createCheckboxItem(title: "Show in Dock", isOn: DockIcon.isOn) {
+            menu.addItem(createMenuItem(title: "Show in Dock", leading: .checkmark(DockIcon.isOn)) {
                 DockIcon.set(!DockIcon.isOn)
             })
             #if !APPSTORE
-            let updateItem = createActionItem(title: "Check for updates...", symbolName: "arrow.triangle.2.circlepath") {
+            let updateItem = createMenuItem(title: "Check for updates...", leading: .symbol("arrow.triangle.2.circlepath")) {
                 UpdateChecker.check()
             }
             menu.addItem(updateItem)
             #endif
-            let quitItem = createActionItem(title: "Quit", symbolName: "power") {
+            let quitItem = createMenuItem(title: "Quit", leading: .symbol("power")) {
                 NSApplication.shared.terminate(nil)
             }
             menu.addItem(quitItem)
@@ -408,7 +471,6 @@ final class AppController: NSObject, NSMenuDelegate {
     }
 
     private func buildDeviceList() {
-        hasPairedDevice = false
         if manager.discoveredDevices.isEmpty {
             let scanning = NSMenuItem(title: "Scanning for devices...", action: nil, keyEquivalent: "")
             scanning.isEnabled = false
@@ -418,7 +480,6 @@ final class AppController: NSObject, NSMenuDelegate {
             let nearestID = manager.nearestDeviceID
             for device in sorted {
                 let isPaired = KeychainStorage.load(for: device.id) != nil
-                if isPaired { hasPairedDevice = true }
                 let item = createDeviceItem(device: device, isPaired: isPaired, isNearest: device.id == nearestID)
                 menu.addItem(item)
             }
@@ -493,57 +554,36 @@ final class AppController: NSObject, NSMenuDelegate {
         return item
     }
 
-    private func createActionItem(title: String, symbolName: String? = nil, action: @escaping () -> Void) -> NSMenuItem {
-        let height = DS.ControlSize.menuItemHeight
-        let width = DS.ControlSize.menuItemWidth
-
-        let containerView = HighlightingMenuItemView(frame: NSRect(x: 0, y: 0, width: width, height: height))
-
-        var labelX = DS.Spacing.md
-        if let symbolName {
-            let iconSize = DS.ControlSize.iconMedium
-            let iconY = (height - iconSize) / 2
-            let iconView = NSImageView(frame: NSRect(x: DS.Spacing.md, y: iconY, width: iconSize, height: iconSize))
-            iconView.image = NSImage(systemSymbolName: symbolName, accessibilityDescription: nil)
-            iconView.contentTintColor = DS.Colors.iconForeground
-            iconView.imageScaling = .scaleProportionallyUpOrDown
-            containerView.addSubview(iconView)
-            labelX = DS.Spacing.md + iconSize + DS.Spacing.sm
-        }
-
-        let labelY = (height - 17) / 2
-        let labelWidth = width - labelX - DS.Spacing.md
-        let nameLabel = NSTextField(labelWithString: title)
-        nameLabel.frame = NSRect(x: labelX, y: labelY, width: labelWidth, height: 17)
-        nameLabel.font = DS.Typography.label
-        nameLabel.textColor = DS.Colors.foreground
-        nameLabel.lineBreakMode = .byTruncatingTail
-        containerView.addSubview(nameLabel)
-
-        containerView.onAction = action
-
-        let item = NSMenuItem(title: title, action: nil, keyEquivalent: "")
-        item.view = containerView
-        return item
-    }
-
-    private func createCheckboxItem(title: String, isOn: Bool, action: @escaping () -> Void) -> NSMenuItem {
+    private func createMenuItem(title: String, leading: MenuRowLeading = .none, action: @escaping () -> Void) -> NSMenuItem {
         let height = DS.ControlSize.menuItemHeight
         let width = DS.ControlSize.menuItemWidth
 
         let containerView = HighlightingMenuItemView(frame: NSRect(x: 0, y: 0, width: width, height: height))
 
         let iconSize = DS.ControlSize.iconMedium
-        let checkX = DS.Spacing.md
-        let checkY = (height - iconSize) / 2
-        let checkmark = NSTextField(labelWithString: isOn ? "✓" : "")
-        checkmark.frame = NSRect(x: checkX, y: checkY, width: iconSize, height: iconSize)
-        checkmark.font = NSFont.systemFont(ofSize: 12, weight: .semibold)
-        checkmark.textColor = DS.Colors.foreground
-        checkmark.alignment = .center
-        containerView.addSubview(checkmark)
+        let iconY = (height - iconSize) / 2
+        var labelX = DS.Spacing.md
 
-        let labelX = DS.Spacing.md + iconSize + DS.Spacing.sm
+        switch leading {
+        case .none:
+            break
+        case .symbol(let symbolName):
+            let iconView = NSImageView(frame: NSRect(x: DS.Spacing.md, y: iconY, width: iconSize, height: iconSize))
+            iconView.image = NSImage(systemSymbolName: symbolName, accessibilityDescription: nil)
+            iconView.contentTintColor = DS.Colors.iconForeground
+            iconView.imageScaling = .scaleProportionallyUpOrDown
+            containerView.addSubview(iconView)
+            labelX = DS.Spacing.md + iconSize + DS.Spacing.sm
+        case .checkmark(let isOn):
+            let checkmark = NSTextField(labelWithString: isOn ? "✓" : "")
+            checkmark.frame = NSRect(x: DS.Spacing.md, y: iconY, width: iconSize, height: iconSize)
+            checkmark.font = NSFont.systemFont(ofSize: 12, weight: .semibold)
+            checkmark.textColor = DS.Colors.foreground
+            checkmark.alignment = .center
+            containerView.addSubview(checkmark)
+            labelX = DS.Spacing.md + iconSize + DS.Spacing.sm
+        }
+
         let labelY = (height - 17) / 2
         let labelWidth = width - labelX - DS.Spacing.md
         let nameLabel = NSTextField(labelWithString: title)
@@ -604,7 +644,7 @@ final class AppController: NSObject, NSMenuDelegate {
         }
         maskImage.capInsets = NSEdgeInsets(top: cornerRadius, left: cornerRadius, bottom: cornerRadius, right: cornerRadius)
         maskImage.resizingMode = .stretch
-        
+
         let vibrancy = NSVisualEffectView(frame: NSRect(x: 0, y: 0, width: 176, height: 400))
         vibrancy.material = .menu
         vibrancy.state = .active
@@ -672,6 +712,7 @@ final class AppController: NSObject, NSMenuDelegate {
         installClickOutsideMonitor()
 
         // Observe "Always on top" toggle changes while panel is open
+        var lastAlwaysOnTop = alwaysOnTop
         alwaysOnTopObserver = NotificationCenter.default.addObserver(
             forName: UserDefaults.didChangeNotification,
             object: nil,
@@ -679,6 +720,8 @@ final class AppController: NSObject, NSMenuDelegate {
         ) { [weak self] _ in
             guard let self, let panel = self.panel else { return }
             let onTop = UserDefaults.standard.object(forKey: "alwaysOnTop") as? Bool ?? true
+            guard onTop != lastAlwaysOnTop else { return }
+            lastAlwaysOnTop = onTop
             panel.isFloatingPanel = onTop
             panel.level = onTop ? .statusBar : .normal
             if onTop {
@@ -698,7 +741,7 @@ final class AppController: NSObject, NSMenuDelegate {
     private func bringPanelHere() {
         guard let panel else { return }
         if !panel.isOnActiveSpace || !panel.isVisible {
-            log.error("bringPanelHere: panel was off this desktop (onActiveSpace=\(panel.isOnActiveSpace, privacy: .public) visible=\(panel.isVisible, privacy: .public))")
+            log.debug("bringPanelHere: panel was off this desktop (onActiveSpace=\(panel.isOnActiveSpace) visible=\(panel.isVisible))")
         }
         NSApp.activate(ignoringOtherApps: true)
         panel.makeKeyAndOrderFront(nil)
@@ -708,17 +751,22 @@ final class AppController: NSObject, NSMenuDelegate {
         }
     }
 
-    private func dismissPanel() {
+    private func teardownPanelObservers() {
         removeKeyboardMonitor()
         removeClickOutsideMonitor()
         if let observer = alwaysOnTopObserver {
             NotificationCenter.default.removeObserver(observer)
             alwaysOnTopObserver = nil
         }
-        savePanelPosition()
-        panel?.close()
+    }
+
+    private func dismissPanel(savePosition: Bool = true) {
+        teardownPanelObservers()
+        if savePosition { savePanelPosition() }
+        let closingPanel = panel
         panel = nil
         remoteWindow.closed()
+        closingPanel?.close()
     }
 
     private func savePanelPosition() {
@@ -738,8 +786,8 @@ final class AppController: NSObject, NSMenuDelegate {
         log.info("save: topLeft (\(frame.minX), \(frame.maxY)) for device \(deviceID)")
     }
 
-    private func savedPanelOrigin(panelHeight: CGFloat) -> NSPoint? {
-        guard let deviceID = manager.connectedDeviceID else {
+    private func savedPanelOrigin(for deviceID: String? = nil, panelHeight: CGFloat) -> NSPoint? {
+        guard let deviceID = deviceID ?? manager.connectedDeviceID else {
             log.debug("restore: no connectedDeviceID")
             return nil
         }
@@ -855,7 +903,6 @@ final class AppController: NSObject, NSMenuDelegate {
             manager.disconnect()
         case .keyboard:
             manager.keyboardToggleCounter &+= 1
-            manager.triggerKeyboardBlink(.siri)
         case .appSearch:
             let key = "showAppsSearch"
             UserDefaults.standard.set(!UserDefaults.standard.bool(forKey: key), forKey: key)
@@ -893,6 +940,7 @@ final class AppController: NSObject, NSMenuDelegate {
     // MARK: - NSMenuDelegate
 
     func menuWillOpen(_ menu: NSMenu) {
+        clearPendingOpen()
         manager.refreshScanning()
         rebuildMenu()
     }
@@ -904,9 +952,12 @@ final class AppController: NSObject, NSMenuDelegate {
     }
 }
 
-// MARK: - Panel SwiftUI content
-
 // MARK: - Key-capable panel
+
+private final class WeakBox<T: AnyObject>: @unchecked Sendable {
+    weak var value: T?
+    init(_ value: T) { self.value = value }
+}
 
 private final class KeyablePanel: NSPanel {
     override var canBecomeKey: Bool { true }
@@ -941,219 +992,6 @@ private final class ArrowCursorHostingView<Content: View>: NSHostingView<Content
     }
 }
 
-struct PanelMenuButton: View {
-    let deviceID: String
-    let onUnpair: () -> Void
-    @AppStorage("alwaysOnTop") private var alwaysOnTop = true
-    @AppStorage(CloseOnClickOutside.key) private var closeOnClickOutside = false
-    @AppStorage("showAppsSearch") private var showAppsSearch = false
-    @AppStorage("showShortcutHints") private var showShortcutHints = false
-    @AppStorage("showArtwork") private var showArtwork = true
-    @State private var showingHotkeyRecorder = false
-    @State private var currentHotkey: ShortcutKeys?
-
-    var body: some View {
-        Menu {
-            Toggle("Always on top", isOn: $alwaysOnTop)
-            Toggle("Close when clicking outside", isOn: $closeOnClickOutside)
-            Toggle("Show app search", isOn: $showAppsSearch)
-                .keyboardShortcut("f", modifiers: .command)
-            Toggle("Show artwork", isOn: $showArtwork)
-            Divider()
-            Toggle("Show shortcut hints", isOn: $showShortcutHints)
-            Button("Keyboard shortcuts…") {
-                ShortcutsWindow.show(beside: NSApp.keyWindow)
-            }
-            Divider()
-            Button(hotkeyButtonTitle) {
-                showingHotkeyRecorder = true
-            }
-            if currentHotkey != nil {
-                Button("Remove hotkey", role: .destructive) {
-                    HotkeyStorage.save(deviceID: deviceID, keys: nil)
-                    currentHotkey = nil
-                }
-            }
-            Divider()
-            Button("Unpair", role: .destructive, action: onUnpair)
-        } label: {
-            ZStack {
-                Circle()
-                    .fill(Color.secondary.opacity(0.15))
-                    .frame(width: 20, height: 20)
-                Image(systemName: "ellipsis")
-                    .font(.system(size: 9, weight: .bold))
-                    .foregroundStyle(.secondary)
-            }
-        }
-        .buttonStyle(.plain)
-        .menuStyle(.borderlessButton)
-        .menuIndicator(.hidden)
-        .fixedSize()
-        .popover(isPresented: $showingHotkeyRecorder) {
-            ShortcutRecorderView(deviceID: deviceID) { keys in
-                currentHotkey = keys
-                showingHotkeyRecorder = false
-            }
-        }
-        .onAppear {
-            currentHotkey = HotkeyStorage.load(deviceID: deviceID)
-        }
-    }
-
-    private var hotkeyButtonTitle: String {
-        if let keys = currentHotkey {
-            return "Change hotkey (\(keys.displayString))"
-        }
-        return "Assign hotkey..."
-    }
-}
-
-struct ShortcutRecorderView: View {
-    let deviceID: String
-    let onRecorded: (ShortcutKeys?) -> Void
-    @State private var isRecording = false
-    @State private var recordedKeys: ShortcutKeys?
-
-    var body: some View {
-        VStack(spacing: 12) {
-            Text(displayText)
-                .font(.system(.title2, design: .monospaced))
-                .foregroundStyle(isRecording && recordedKeys == nil ? .secondary : .primary)
-                .frame(minWidth: 100, minHeight: 30)
-                .padding(.horizontal, 16)
-                .padding(.vertical, 8)
-                .background(Color.secondary.opacity(0.15))
-                .cornerRadius(8)
-
-            Text("Use ⌘, ⌥, ⌃, ⇧ with a key")
-                .font(.caption)
-                .foregroundStyle(.secondary)
-
-            HStack(spacing: 12) {
-                Button("Cancel") {
-                    onRecorded(HotkeyStorage.load(deviceID: deviceID))
-                }
-                .keyboardShortcut(.cancelAction)
-
-                Button("Save") {
-                    if let keys = recordedKeys {
-                        HotkeyStorage.save(deviceID: deviceID, keys: keys)
-                    }
-                    onRecorded(recordedKeys)
-                }
-                .keyboardShortcut(.defaultAction)
-                .disabled(recordedKeys == nil)
-            }
-        }
-        .padding(20)
-        .frame(width: 220)
-        .background(ShortcutRecorderHelper(isRecording: $isRecording, recordedKeys: $recordedKeys))
-        .onAppear {
-            isRecording = true
-            recordedKeys = HotkeyStorage.load(deviceID: deviceID)
-        }
-        .onDisappear {
-            isRecording = false
-        }
-    }
-
-    private var displayText: String {
-        if let keys = recordedKeys {
-            return keys.displayString
-        }
-        return isRecording ? "Press keys..." : "None"
-    }
-}
-
-struct ShortcutRecorderHelper: NSViewRepresentable {
-    @Binding var isRecording: Bool
-    @Binding var recordedKeys: ShortcutKeys?
-
-    func makeNSView(context: Context) -> ShortcutRecorderNSView {
-        let view = ShortcutRecorderNSView()
-        view.onShortcutRecorded = { keys in
-            recordedKeys = keys
-        }
-        return view
-    }
-
-    func updateNSView(_ nsView: ShortcutRecorderNSView, context: Context) {
-        nsView.isRecording = isRecording
-    }
-}
-
-final class ShortcutRecorderNSView: NSView {
-    var isRecording = false
-    var onShortcutRecorded: ((ShortcutKeys) -> Void)?
-    private var monitor: Any?
-
-    override var acceptsFirstResponder: Bool { true }
-
-    override func viewDidMoveToWindow() {
-        super.viewDidMoveToWindow()
-        if window != nil {
-            setupMonitor()
-        } else {
-            removeMonitor()
-        }
-    }
-
-    private func setupMonitor() {
-        removeMonitor()
-        monitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
-            guard let self, self.isRecording else { return event }
-
-            let modifiers = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
-
-            // Require at least one modifier
-            guard !modifiers.isEmpty else { return event }
-
-            // Ignore if only modifier keys pressed (no actual key)
-            let keyCode = event.keyCode
-            let modifierKeyCodes: Set<UInt16> = [54, 55, 56, 57, 58, 59, 60, 61, 62, 63] // Cmd, Shift, Option, Ctrl variants
-            if modifierKeyCodes.contains(keyCode) { return event }
-
-            let keys = ShortcutKeys(modifiers: modifiers.rawValue, keyCode: keyCode)
-            DispatchQueue.main.async {
-                self.onShortcutRecorded?(keys)
-            }
-            return nil
-        }
-    }
-
-    private func removeMonitor() {
-        if let monitor {
-            NSEvent.removeMonitor(monitor)
-            self.monitor = nil
-        }
-    }
-
-    deinit {
-        removeMonitor()
-    }
-}
-
-struct PanelCloseButton: View {
-    let action: () -> Void
-
-    var body: some View {
-        Button(action: action) {
-            ZStack {
-                Circle()
-                    .fill(Color.secondary.opacity(0.2))
-                    .frame(width: 28, height: 28)
-                Image(systemName: "xmark")
-                    .font(.system(size: 12, weight: .bold))
-                    .foregroundStyle(.secondary)
-            }
-            .contentShape(Circle())
-        }
-        .buttonStyle(.plain)
-        .help("Close remote (⌘W)")
-    }
-}
-
 struct PanelContentView: View {
     @Environment(AppleTVManager.self) private var manager
 
@@ -1184,361 +1022,13 @@ extension AppController: NSWindowDelegate {
 
     func windowWillClose(_ notification: Notification) {
         if (notification.object as? NSPanel) === panel {
-            removeClickOutsideMonitor()
+            teardownPanelObservers()
             savePanelPosition()
+            panel = nil
+            remoteWindow.closed()
             if manager.connectionStatus != .disconnected {
                 manager.disconnect()
             }
-            panel = nil
-            remoteWindow.closed()
         }
-    }
-}
-
-// MARK: - Pairing menu item
-
-final class PairingMenuItem: NSMenuItem {
-
-    private let manager: AppleTVManager
-    private var digits: [Int?] = [nil, nil, nil, nil]
-    private var digitLabels: [NSTextField] = []
-    private var digitBoxes: [NSView] = []
-    private weak var containerView: PairingContainerView?
-    private weak var titleLabel: NSTextField?
-    private weak var spinner: NSProgressIndicator?
-    private var isSubmitted = false
-
-    init(manager: AppleTVManager) {
-        self.manager = manager
-        super.init(title: "Pairing", action: nil, keyEquivalent: "")
-        self.view = buildView()
-    }
-
-    required init(coder: NSCoder) {
-        fatalError()
-    }
-
-    private var currentIndex: Int {
-        digits.firstIndex(where: { $0 == nil }) ?? 4
-    }
-
-    private func buildView() -> NSView {
-        let width = DS.ControlSize.menuItemWidth
-        let padding = DS.Spacing.lg
-
-        // Layout
-        let digitBoxSize: CGFloat = 44
-        let digitBoxSpacing: CGFloat = DS.Spacing.sm
-        let allDigitsWidth = digitBoxSize * 4 + digitBoxSpacing * 3
-        let titleHeight: CGFloat = 17
-        let closeButtonSize: CGFloat = 20
-        let topPadding = DS.Spacing.md
-        let afterTitle = DS.Spacing.md
-        let bottomPadding = DS.Spacing.lg
-
-        let totalHeight = topPadding + titleHeight + afterTitle + digitBoxSize + bottomPadding
-
-        let container = PairingContainerView(
-            frame: NSRect(x: 0, y: 0, width: width, height: totalHeight),
-            onDigit: { [weak self] digit in self?.enterDigit(digit) },
-            onBackspace: { [weak self] in self?.backspace() }
-        )
-        containerView = container
-
-        // Title
-        let titleY = totalHeight - topPadding - titleHeight
-        let title = NSTextField(labelWithString: "Enter PIN from your Apple TV")
-        title.frame = NSRect(x: padding, y: titleY, width: width - padding * 2 - closeButtonSize - DS.Spacing.sm, height: titleHeight)
-        title.font = DS.Typography.labelMedium
-        title.textColor = DS.Colors.foreground
-        container.addSubview(title)
-        titleLabel = title
-
-        // Close (X) button — top right
-        let closeX = width - padding - closeButtonSize
-        let closeY = titleY + (titleHeight - closeButtonSize) / 2
-        let closeButton = CloseButton(frame: NSRect(x: closeX, y: closeY, width: closeButtonSize, height: closeButtonSize))
-        closeButton.onPress = { [weak self] in
-            self?.manager.disconnect()
-        }
-        container.addSubview(closeButton)
-
-        // Digit boxes — centered
-        let digitsY = titleY - afterTitle - digitBoxSize
-        let digitsX = (width - allDigitsWidth) / 2
-        let digitBoxBg = NSColor(name: nil) { $0.isDark ? NSColor(white: 0.22, alpha: 1) : NSColor(white: 0.82, alpha: 1) }
-        let digitBoxBorder = NSColor(name: nil) { $0.isDark ? NSColor(white: 0.40, alpha: 1) : NSColor(white: 0.60, alpha: 1) }
-        let digitBoxFocusBorder = NSColor(name: nil) { $0.isDark ? NSColor(white: 0.70, alpha: 1) : NSColor(white: 0.30, alpha: 1) }
-
-        for i in 0..<4 {
-            let boxX = digitsX + CGFloat(i) * (digitBoxSize + digitBoxSpacing)
-            let box = DigitBoxView(frame: NSRect(x: boxX, y: digitsY, width: digitBoxSize, height: digitBoxSize))
-            box.bgColor = digitBoxBg
-            box.borderColor = digitBoxBorder
-            box.focusBorderColor = digitBoxFocusBorder
-            container.addSubview(box)
-            digitBoxes.append(box)
-
-            let labelHeight: CGFloat = 22
-            let labelY = (digitBoxSize - labelHeight) / 2
-            let label = NSTextField(labelWithString: "")
-            label.frame = NSRect(x: 0, y: labelY, width: digitBoxSize, height: labelHeight)
-            label.font = NSFont.monospacedDigitSystemFont(ofSize: 18, weight: .semibold)
-            label.textColor = DS.Colors.foreground
-            label.alignment = .center
-            box.addSubview(label)
-            digitLabels.append(label)
-        }
-
-        let spinnerSize: CGFloat = 24
-        let spinner = NSProgressIndicator(frame: NSRect(
-            x: (width - spinnerSize) / 2,
-            y: digitsY + (digitBoxSize - spinnerSize) / 2,
-            width: spinnerSize,
-            height: spinnerSize
-        ))
-        spinner.style = .spinning
-        spinner.isDisplayedWhenStopped = false
-        container.addSubview(spinner)
-        self.spinner = spinner
-
-        updateDigitDisplay()
-        return container
-    }
-
-    func enterDigit(_ digit: Int) {
-        guard !isSubmitted, currentIndex < 4 else { return }
-        digits[currentIndex] = digit
-        updateDigitDisplay()
-        if currentIndex == 4 {
-            isSubmitted = true
-            showSubmitted()
-            let pin = digits.compactMap { $0 }.map(String.init).joined()
-            manager.submitPIN(pin)
-        }
-    }
-
-    /// Lock the PIN while the Apple TV verifies it, which can take a while.
-    private func showSubmitted() {
-        titleLabel?.stringValue = "Pairing with Apple TV…"
-        digitBoxes.forEach { $0.alphaValue = 0.3 }
-        spinner?.startAnimation(nil)
-    }
-
-    func backspace() {
-        let idx = currentIndex - 1
-        guard !isSubmitted, idx >= 0 else { return }
-        digits[idx] = nil
-        updateDigitDisplay()
-    }
-
-    private func updateDigitDisplay() {
-        for (i, label) in digitLabels.enumerated() {
-            label.stringValue = digits[i].map(String.init) ?? ""
-        }
-        for (i, box) in digitBoxes.enumerated() {
-            if let digitBox = box as? DigitBoxView {
-                digitBox.isFocused = i == currentIndex
-                digitBox.needsDisplay = true
-            }
-        }
-    }
-}
-
-// MARK: - Digit box
-
-private final class DigitBoxView: NSView {
-
-    var bgColor: NSColor = .gray
-    var borderColor: NSColor = .darkGray
-    var focusBorderColor: NSColor = .black
-    var isFocused = false
-
-    override func draw(_ dirtyRect: NSRect) {
-        bgColor.setFill()
-        let path = NSBezierPath(roundedRect: bounds, xRadius: DS.Radius.md, yRadius: DS.Radius.md)
-        path.fill()
-
-        let strokeColor = isFocused ? focusBorderColor : borderColor
-        strokeColor.setStroke()
-        let strokePath = NSBezierPath(roundedRect: bounds.insetBy(dx: 1, dy: 1), xRadius: DS.Radius.md, yRadius: DS.Radius.md)
-        strokePath.lineWidth = 2
-        strokePath.stroke()
-    }
-}
-
-// MARK: - Itsyhome promo banner
-
-private final class ItsyhomePromoView: HighlightingMenuItemView {
-
-    private var isHovered = false
-
-    override init(frame: NSRect) {
-        super.init(frame: frame)
-        onMouseEnter = { [weak self] in self?.isHovered = true }
-        onMouseExit = { [weak self] in self?.isHovered = false }
-        setupContent()
-    }
-
-    required init?(coder: NSCoder) { fatalError() }
-
-    private func setupContent() {
-        let width = bounds.width
-        let height = bounds.height
-        let insetX: CGFloat = 4
-        let insetRect = NSRect(x: insetX, y: 0, width: width - insetX * 2, height: height)
-
-        // Icon
-        let iconSize: CGFloat = 32
-        let iconX = insetRect.minX + DS.Spacing.md
-        let iconY = (height - iconSize) / 2
-        let iconView = NSImageView(frame: NSRect(x: iconX, y: iconY, width: iconSize, height: iconSize))
-        iconView.image = Bundle.main.image(forResource: "itsyhome-icon")
-        iconView.imageScaling = .scaleProportionallyUpOrDown
-        iconView.wantsLayer = true
-        iconView.layer?.cornerRadius = 6
-        iconView.layer?.masksToBounds = true
-        addSubview(iconView)
-
-        // Title
-        let textX = iconX + iconSize + DS.Spacing.sm
-        let chevronSize: CGFloat = 10
-        let textMaxWidth = insetRect.maxX - textX - DS.Spacing.md - chevronSize - DS.Spacing.xs
-        let titleLabel = NSTextField(labelWithString: "HomeKit in menu bar")
-        titleLabel.frame = NSRect(x: textX, y: height / 2 + 1, width: textMaxWidth, height: 17)
-        titleLabel.font = NSFont.systemFont(ofSize: 12, weight: .bold)
-        titleLabel.textColor = .white
-        titleLabel.lineBreakMode = .byTruncatingTail
-        addSubview(titleLabel)
-
-        // Subtitle
-        let subtitleLabel = NSTextField(labelWithString: "Try Itsyhome – it's free")
-        subtitleLabel.frame = NSRect(x: textX, y: height / 2 - 16, width: textMaxWidth, height: 15)
-        subtitleLabel.font = NSFont.systemFont(ofSize: 12, weight: .regular)
-        subtitleLabel.textColor = NSColor.white.withAlphaComponent(0.75)
-        subtitleLabel.lineBreakMode = .byTruncatingTail
-        addSubview(subtitleLabel)
-
-        // Chevron
-        let chevronX = insetRect.maxX - DS.Spacing.md - chevronSize
-        let chevronY = (height - chevronSize) / 2
-        let chevronView = NSImageView(frame: NSRect(x: chevronX, y: chevronY, width: chevronSize, height: chevronSize))
-        chevronView.image = NSImage(systemSymbolName: "chevron.right", accessibilityDescription: nil)
-        chevronView.contentTintColor = NSColor.white.withAlphaComponent(0.75)
-        chevronView.imageScaling = .scaleProportionallyUpOrDown
-        addSubview(chevronView)
-    }
-
-    override func draw(_ dirtyRect: NSRect) {
-        let insetRect = bounds.insetBy(dx: 4, dy: 0)
-
-        if isHovered {
-            NSColor.selectedContentBackgroundColor.setFill()
-            NSBezierPath(roundedRect: insetRect, xRadius: 4, yRadius: 4).fill()
-        } else {
-            let gradient = NSGradient(
-                starting: DS.Colors.promoGradientStart,
-                ending: DS.Colors.promoGradientEnd
-            )
-            gradient?.draw(in: NSBezierPath(roundedRect: insetRect, xRadius: 6, yRadius: 6), angle: 0)
-        }
-    }
-}
-
-// MARK: - Pairing container (captures keyboard)
-
-private final class PairingContainerView: NSView {
-
-    var onDigit: ((Int) -> Void)?
-    var onBackspace: (() -> Void)?
-
-    override var acceptsFirstResponder: Bool { true }
-
-    init(frame: NSRect, onDigit: @escaping (Int) -> Void, onBackspace: @escaping () -> Void) {
-        self.onDigit = onDigit
-        self.onBackspace = onBackspace
-        super.init(frame: frame)
-    }
-
-    required init?(coder: NSCoder) { fatalError() }
-
-    override func viewDidMoveToWindow() {
-        super.viewDidMoveToWindow()
-        if window != nil {
-            DispatchQueue.main.async { [weak self] in
-                self?.window?.makeFirstResponder(self)
-            }
-        }
-    }
-
-    override func keyDown(with event: NSEvent) {
-        guard let chars = event.characters else { return }
-        for ch in chars {
-            if let digit = ch.wholeNumberValue {
-                onDigit?(digit)
-            } else if ch == "\u{7F}" || ch == "\u{08}" {
-                onBackspace?()
-            }
-        }
-    }
-}
-
-// MARK: - Close button (X)
-
-private final class CloseButton: NSView {
-
-    var onPress: (() -> Void)?
-    private var isHovered = false
-    private var trackingArea: NSTrackingArea?
-
-    override func updateTrackingAreas() {
-        super.updateTrackingAreas()
-        if let existing = trackingArea { removeTrackingArea(existing) }
-        let area = NSTrackingArea(
-            rect: bounds,
-            options: [.mouseEnteredAndExited, .activeAlways],
-            owner: self,
-            userInfo: nil
-        )
-        addTrackingArea(area)
-        trackingArea = area
-    }
-
-    override func mouseEntered(with event: NSEvent) {
-        isHovered = true
-        needsDisplay = true
-    }
-
-    override func mouseExited(with event: NSEvent) {
-        isHovered = false
-        needsDisplay = true
-    }
-
-    override func mouseUp(with event: NSEvent) {
-        if bounds.contains(convert(event.locationInWindow, from: nil)) {
-            enclosingMenuItem?.menu?.cancelTracking()
-            onPress?()
-        }
-    }
-
-    override func draw(_ dirtyRect: NSRect) {
-        // Circle background
-        let circleBg: NSColor = isHovered
-            ? DS.Colors.muted
-            : DS.Colors.secondary
-        circleBg.setFill()
-        NSBezierPath(ovalIn: bounds).fill()
-
-        // X mark
-        let inset: CGFloat = 6
-        let path = NSBezierPath()
-        path.move(to: NSPoint(x: inset, y: inset))
-        path.line(to: NSPoint(x: bounds.width - inset, y: bounds.height - inset))
-        path.move(to: NSPoint(x: bounds.width - inset, y: inset))
-        path.line(to: NSPoint(x: inset, y: bounds.height - inset))
-        path.lineWidth = 1.5
-        path.lineCapStyle = .round
-        DS.Colors.mutedForeground.setStroke()
-        path.stroke()
     }
 }

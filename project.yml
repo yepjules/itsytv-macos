@@ -111,6 +111,8 @@ targets:
       - path: itsytv/Onboarding
       - path: itsytv/Remote
       - path: itsytv/Shortcuts
+      - path: itsytv/Utilities/HotkeyManager.swift
+      - path: itsytv/Utilities/ScriptCommandHelpers.swift
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.itsytv.app.tests

@@ -63,7 +63,8 @@ struct IosPromoView: View {
         .onChange(of: showingQR) { _, _ in
             guard let window = window,
                   let hostingView = window.contentView as? NSHostingView<IosPromoView> else { return }
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { [weak window, weak hostingView] in
+                guard let window, let hostingView else { return }
                 let newHeight = hostingView.fittingSize.height
                 let oldFrame = window.frame
                 let newFrame = NSRect(
@@ -186,17 +187,23 @@ struct IosPromoView: View {
     }
 }
 
+private final class KeyableWindow: NSWindow {
+    override var canBecomeKey: Bool { true }
+}
+
 enum IosPromoHelper {
     private static let dismissedKey = "iosPromoDismissed"
+    private static var window: NSWindow?
+    private static var closeObserver: NSObjectProtocol?
 
     static var shouldShow: Bool {
         !UserDefaults.standard.bool(forKey: dismissedKey)
     }
 
     static func showIfNeeded() {
-        guard shouldShow else { return }
+        guard shouldShow, window == nil else { return }
 
-        let window = NSWindow(
+        let window = KeyableWindow(
             contentRect: NSRect(
                 x: 0,
                 y: 0,
@@ -213,7 +220,7 @@ enum IosPromoHelper {
         window.isMovableByWindowBackground = true
         window.isReleasedWhenClosed = false
         let hostingView = NSHostingView(rootView: IosPromoView(
-            onDismiss: { window.close() },
+            onDismiss: { [weak window] in window?.close() },
             window: window
         ))
         window.contentView = hostingView
@@ -224,6 +231,18 @@ enum IosPromoHelper {
                 height: fittingSize.height
             )
         )
+        closeObserver = NotificationCenter.default.addObserver(
+            forName: NSWindow.willCloseNotification,
+            object: window,
+            queue: .main
+        ) { _ in
+            if let closeObserver {
+                NotificationCenter.default.removeObserver(closeObserver)
+            }
+            closeObserver = nil
+            Self.window = nil
+        }
+        Self.window = window
         window.center()
         window.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)

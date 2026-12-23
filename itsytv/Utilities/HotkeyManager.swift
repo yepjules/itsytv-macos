@@ -1,8 +1,14 @@
 import AppKit
 import Carbon.HIToolbox
+import os.log
+
+private let log = Logger(subsystem: "com.itsytv.app", category: "Hotkey")
 
 final class HotkeyManager {
     static let shared = HotkeyManager()
+
+    /// Modifier-only key codes (Cmd, Shift, Caps Lock, Option, Ctrl, Fn).
+    private static let modifierKeyCodes: Set<UInt16> = [54, 55, 56, 57, 58, 59, 60, 61, 62, 63]
 
     private var hotkeys: [UInt32: (id: EventHotKeyID, ref: EventHotKeyRef?, deviceID: String)] = [:]
     private var nextId: UInt32 = 1
@@ -10,6 +16,19 @@ final class HotkeyManager {
 
     private init() {
         installCarbonHandler()
+    }
+
+    /// Validates a key-down event for global hotkey recording.
+    /// Uses `ShortcutKeys.relevantModifiers` (⌘⌥⌃⇧) so Caps Lock, Fn, or arrow
+    /// numeric-pad flags alone cannot register bare global hotkeys.
+    static func recordedGlobalHotkey(
+        modifiers rawModifiers: NSEvent.ModifierFlags,
+        keyCode: UInt16
+    ) -> ShortcutKeys? {
+        let modifiers = rawModifiers.intersection(ShortcutKeys.relevantModifiers)
+        guard !modifiers.isEmpty else { return nil }
+        guard !modifierKeyCodes.contains(keyCode) else { return nil }
+        return ShortcutKeys(modifiers: modifiers.rawValue, keyCode: keyCode)
     }
 
     private func installCarbonHandler() {
@@ -48,16 +67,21 @@ final class HotkeyManager {
         }
     }
 
-    func register(deviceID: String, keys: ShortcutKeys) {
+    @discardableResult
+    func register(deviceID: String, keys: ShortcutKeys) -> Bool {
         unregister(deviceID: deviceID)
+
+        let modifiers = carbonModifiers(from: NSEvent.ModifierFlags(rawValue: keys.modifiers))
+        guard modifiers != 0 else {
+            log.error("Refusing to register global hotkey without modifiers for device \(deviceID)")
+            return false
+        }
 
         let id = nextId
         nextId += 1
 
         let hotkeyID = EventHotKeyID(signature: OSType(0x4954_5359), id: id) // "ITSY"
         var hotkeyRef: EventHotKeyRef?
-
-        let modifiers = carbonModifiers(from: NSEvent.ModifierFlags(rawValue: keys.modifiers))
 
         let status = RegisterEventHotKey(
             UInt32(keys.keyCode),
@@ -70,6 +94,10 @@ final class HotkeyManager {
 
         if status == noErr {
             hotkeys[id] = (hotkeyID, hotkeyRef, deviceID)
+            return true
+        } else {
+            log.error("RegisterEventHotKey failed (status \(status)) for device \(deviceID)")
+            return false
         }
     }
 
@@ -114,25 +142,42 @@ final class HotkeyManager {
 enum HotkeyStorage {
     private static let storageKey = "deviceHotkeys"
 
-    static func save(deviceID: String, keys: ShortcutKeys?) {
-        var all = loadAll()
+    @discardableResult
+    static func save(
+        deviceID: String,
+        keys: ShortcutKeys?,
+        defaults: UserDefaults = .standard,
+        register: (String, ShortcutKeys) -> Bool = { HotkeyManager.shared.register(deviceID: $0, keys: $1) },
+        unregister: (String) -> Void = { HotkeyManager.shared.unregister(deviceID: $0) }
+    ) -> Bool {
+        var all = loadAll(defaults: defaults)
+        let previousKeys = all[deviceID]
+
         if let keys {
+            guard register(deviceID, keys) else {
+                if let previousKeys {
+                    _ = register(deviceID, previousKeys)
+                }
+                return false
+            }
             all[deviceID] = keys
         } else {
+            unregister(deviceID)
             all.removeValue(forKey: deviceID)
         }
+
         if let data = try? JSONEncoder().encode(all) {
-            UserDefaults.standard.set(data, forKey: storageKey)
+            defaults.set(data, forKey: storageKey)
         }
-        HotkeyManager.shared.reregisterAll()
+        return true
     }
 
-    static func load(deviceID: String) -> ShortcutKeys? {
-        loadAll()[deviceID]
+    static func load(deviceID: String, defaults: UserDefaults = .standard) -> ShortcutKeys? {
+        loadAll(defaults: defaults)[deviceID]
     }
 
-    static func loadAll() -> [String: ShortcutKeys] {
-        guard let data = UserDefaults.standard.data(forKey: storageKey),
+    static func loadAll(defaults: UserDefaults = .standard) -> [String: ShortcutKeys] {
+        guard let data = defaults.data(forKey: storageKey),
               let all = try? JSONDecoder().decode([String: ShortcutKeys].self, from: data) else {
             return [:]
         }

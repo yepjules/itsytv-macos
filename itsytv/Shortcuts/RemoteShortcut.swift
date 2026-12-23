@@ -33,11 +33,11 @@ enum RemoteShortcut: String, CaseIterable, Identifiable {
         }
     }
 
-    /// Current keys (custom or default); nil when the user cleared the shortcut.
-    var keys: ShortcutKeys? { ShortcutSettings.shared.keys(for: self) }
+    /// Current keys (custom or default).
+    var keys: ShortcutKeys { ShortcutSettings.shared.keys(for: self) }
 
     /// Key caps as drawn on screen, one string per cap.
-    var keyCaps: [String] { keys.map(ShortcutKeys.caps) ?? ["–"] }
+    var keyCaps: [String] { ShortcutKeys.caps(keys) }
 
     var label: String { keyCaps.joined() }
 
@@ -61,7 +61,7 @@ enum RemoteShortcut: String, CaseIterable, Identifiable {
     }
 
     /// ⌘ shortcuts also work while a text field has focus.
-    var usesCommand: Bool { keys?.modifierFlags.contains(.command) ?? false }
+    var usesCommand: Bool { keys.modifierFlags.contains(.command) }
 
     /// Held down, these do something different from a click (Back → Home screen,
     /// TV → Control Center, Select → context menu), so key repeat is not forwarded.
@@ -123,8 +123,6 @@ final class ShortcutSettings {
     static let shared = ShortcutSettings(defaults: .standard)
 
     private static let storageKey = "customRemoteShortcuts"
-    /// Stored for a shortcut the user cleared (assigned its keys elsewhere).
-    private static let unassigned = ShortcutKeys(modifiers: 0, keyCode: .max)
 
     @ObservationIgnored private let defaults: UserDefaults
 
@@ -144,9 +142,8 @@ final class ShortcutSettings {
         }
     }
 
-    func keys(for shortcut: RemoteShortcut) -> ShortcutKeys? {
-        let keys = custom[shortcut.rawValue] ?? shortcut.defaultKeys
-        return keys == Self.unassigned ? nil : keys
+    func keys(for shortcut: RemoteShortcut) -> ShortcutKeys {
+        custom[shortcut.rawValue] ?? shortcut.defaultKeys
     }
 
     func isCustomized(_ shortcut: RemoteShortcut) -> Bool {
@@ -158,7 +155,7 @@ final class ShortcutSettings {
     /// Gives `keys` to `shortcut`. A shortcut that already had those keys takes
     /// over the old keys of `shortcut`, so nothing ends up with two meanings.
     func set(_ keys: ShortcutKeys, for shortcut: RemoteShortcut) {
-        let previous = self.keys(for: shortcut) ?? Self.unassigned
+        let previous = self.keys(for: shortcut)
         if let other = RemoteShortcut.allCases.first(where: { $0 != shortcut && self.keys(for: $0) == keys }) {
             assign(previous, to: other)
         }

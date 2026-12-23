@@ -1,5 +1,5 @@
 #!/bin/bash
-set -e
+set -euo pipefail
 
 # Configuration
 APP_NAME="Itsytv"
@@ -41,12 +41,33 @@ ARCHIVE_APP="$ARCHIVE_PATH/Products/Applications/$APP_NAME.app"
 echo "==> Checking architectures..."
 lipo -info "$ARCHIVE_APP/Contents/MacOS/$APP_NAME"
 
-# Find Developer ID provisioning profile
-PROFILE_PATH=$(find ~/Library/Developer/Xcode/UserData/Provisioning\ Profiles -name "*.provisionprofile" -exec sh -c 'security cms -D -i "$1" 2>/dev/null | grep -q "Itsytv Developer ID" && echo "$1"' _ {} \;)
-if [ -z "$PROFILE_PATH" ]; then
-    echo "ERROR: 'Itsytv Developer ID' provisioning profile not found."
-    echo "Download it from developer.apple.com and double-click to install."
+# Find Developer ID provisioning profile (pick newest if multiple match)
+PROFILES_DIR="$HOME/Library/Developer/Xcode/UserData/Provisioning Profiles"
+MATCHING_PROFILES=()
+if [ -d "$PROFILES_DIR" ]; then
+    while IFS= read -r -d '' profile; do
+        profile_plist=$(security cms -D -i "$profile" 2>/dev/null || true)
+        if grep -q "Itsytv Developer ID" <<< "$profile_plist"; then
+            MATCHING_PROFILES+=("$profile")
+        fi
+    done < <(find "$PROFILES_DIR" -name "*.provisionprofile" -print0)
+fi
+if [ "${#MATCHING_PROFILES[@]}" -eq 0 ]; then
+    echo "ERROR: 'Itsytv Developer ID' provisioning profile not found." >&2
+    echo "Download it from developer.apple.com and double-click to install." >&2
     exit 1
+fi
+PROFILE_PATH=""
+NEWEST_MTIME=-1
+for profile in "${MATCHING_PROFILES[@]}"; do
+    mtime=$(stat -f '%m' "$profile")
+    if [ "$mtime" -gt "$NEWEST_MTIME" ]; then
+        NEWEST_MTIME="$mtime"
+        PROFILE_PATH="$profile"
+    fi
+done
+if [ "${#MATCHING_PROFILES[@]}" -gt 1 ]; then
+    echo "==> Found ${#MATCHING_PROFILES[@]} matching profiles; using newest."
 fi
 echo "==> Profile: $PROFILE_PATH"
 
@@ -69,10 +90,10 @@ if [ -d "$SPARKLE_FW" ]; then
     codesign --force --options runtime --timestamp --sign "$SIGNING_IDENTITY" \
         "$SPARKLE_FW"
 fi
-find "$ARCHIVE_APP" \( -name "*.framework" -o -name "*.dylib" \) | while read -r item; do
+while IFS= read -r -d '' item; do
     [ "$item" = "$SPARKLE_FW" ] && continue
     codesign --force --options runtime --timestamp --sign "$SIGNING_IDENTITY" "$item"
-done
+done < <(find "$ARCHIVE_APP" \( -name "*.framework" -o -name "*.dylib" \) -print0)
 
 # Create resolved entitlements (Xcode variables aren't available during manual signing)
 # Also inject application-identifier, team-identifier, and keychain-access-groups
