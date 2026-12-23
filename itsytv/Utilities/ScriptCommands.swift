@@ -11,29 +11,34 @@ private func ensureConnected(_ manager: AppleTVManager) {
     }
 }
 
-private func companionButton(named raw: String) -> CompanionButton? {
-    switch raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
-    case "up": return .up
-    case "down": return .down
-    case "left": return .left
-    case "right": return .right
-    case "select", "ok", "enter": return .select
-    case "menu", "back": return .menu
-    case "home", "tv": return .home
-    case "volumeup", "volume_up", "volume-up", "volup": return .volumeUp
-    case "volumedown", "volume_down", "volume-down", "voldown": return .volumeDown
-    case "siri": return .siri
-    case "screensaver": return .screensaver
-    case "sleep": return .sleep
-    case "wake": return .wake
-    case "playpause", "play_pause", "play-pause", "toggle": return .playPause
-    case "channelup", "channel_up", "channel-up": return .channelUp
-    case "channeldown", "channel_down", "channel-down": return .channelDown
-    case "guide": return .guide
-    case "pageup", "page_up", "page-up": return .pageUp
-    case "pagedown", "page_down", "page-down": return .pageDown
-    default: return nil
+private extension ScriptButton {
+    var companionButton: CompanionButton {
+        switch self {
+        case .up: .up
+        case .down: .down
+        case .left: .left
+        case .right: .right
+        case .select: .select
+        case .menu: .menu
+        case .home: .home
+        case .volumeUp: .volumeUp
+        case .volumeDown: .volumeDown
+        case .siri: .siri
+        case .screensaver: .screensaver
+        case .sleep: .sleep
+        case .wake: .wake
+        case .playPause: .playPause
+        case .channelUp: .channelUp
+        case .channelDown: .channelDown
+        case .guide: .guide
+        case .pageUp: .pageUp
+        case .pageDown: .pageDown
+        }
     }
+}
+
+private func companionButton(named raw: String) -> CompanionButton? {
+    ScriptCommandHelpers.companionButton(named: raw)?.companionButton
 }
 
 private func connectionStatusString(_ status: ConnectionStatus) -> String {
@@ -102,11 +107,7 @@ final class TogglePlayPauseScriptCommand: NSScriptCommand {
                 return
             }
             ensureConnected(manager)
-            if manager.mrpManager.isConnected {
-                manager.mrpManager.sendCommand(.togglePlayPause)
-            } else {
-                manager.pressButton(.playPause)
-            }
+            manager.pressButton(.playPause)
         }
         return nil
     }
@@ -276,10 +277,12 @@ final class LaunchAppScriptCommand: NSScriptCommand {
         Task { @MainActor in
             guard let manager = AppDelegate.shared?.manager else { return }
             ensureConnected(manager)
-            let lowered = query.lowercased()
-            let bundleID = manager.orderedApps.first(where: {
-                $0.bundleID.lowercased() == lowered || $0.name.lowercased() == lowered
-            })?.bundleID ?? query
+            guard let bundleID = ScriptCommandHelpers.resolveAppBundleID(
+                query,
+                in: manager.orderedApps,
+                bundleID: \.bundleID,
+                name: \.name
+            ) else { return }
             manager.launchApp(bundleID: bundleID)
         }
         return nil
@@ -289,8 +292,7 @@ final class LaunchAppScriptCommand: NSScriptCommand {
 @objc(ITSOpenLinkScriptCommand)
 final class OpenLinkScriptCommand: NSScriptCommand {
     override func performDefaultImplementation() -> Any? {
-        guard let text = (directParameter as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
-              let link = URL(string: text), link.scheme != nil else {
+        guard let link = ScriptCommandHelpers.validatedLink(from: directParameter as? String) else {
             scriptErrorNumber = errAEParamMissed
             scriptErrorString = "Missing link"
             return nil
@@ -313,10 +315,12 @@ final class OpenRemoteScriptCommand: NSScriptCommand {
             let manager = appDelegate.manager
             let targetID: String?
             if let query, !query.isEmpty {
-                let lowered = query.lowercased()
-                targetID = manager.discoveredDevices.first(where: {
-                    $0.id.lowercased() == lowered || $0.name.lowercased() == lowered
-                })?.id ?? query
+                targetID = ScriptCommandHelpers.matchDevice(
+                    query,
+                    in: manager.discoveredDevices,
+                    id: \.id,
+                    name: \.name
+                )?.id ?? query
             } else {
                 targetID = manager.lastConnectedDeviceID
             }
@@ -329,21 +333,26 @@ final class OpenRemoteScriptCommand: NSScriptCommand {
 @objc(ITSConnectTVScriptCommand)
 final class ConnectTVScriptCommand: NSScriptCommand {
     override func performDefaultImplementation() -> Any? {
-        let query = (directParameter as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
-        Task { @MainActor in
-            guard let manager = AppDelegate.shared?.manager else { return }
+        MainActor.assumeIsolated {
+            guard let manager = AppDelegate.shared?.manager else { return nil }
+            let query = (directParameter as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
             if let query, !query.isEmpty {
-                let lowered = query.lowercased()
-                if let device = manager.discoveredDevices.first(where: {
-                    $0.id.lowercased() == lowered || $0.name.lowercased() == lowered
-                }) {
-                    manager.connect(to: device)
-                    return
+                guard let device = ScriptCommandHelpers.matchDevice(
+                    query,
+                    in: manager.discoveredDevices,
+                    id: \.id,
+                    name: \.name
+                ) else {
+                    scriptErrorNumber = errAEParamMissed
+                    scriptErrorString = "No Apple TV named \(query) found"
+                    return nil
                 }
+                manager.connect(to: device)
+                return nil
             }
             manager.connectToLastConnectedDevice()
+            return nil
         }
-        return nil
     }
 }
 

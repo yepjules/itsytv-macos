@@ -67,6 +67,7 @@ struct WelcomeView: View {
 enum WelcomeWindow {
     private static var window: NSWindow?
     private static var occlusionObserver: NSObjectProtocol?
+    private static var closeObserver: NSObjectProtocol?
 
     static func show(iconHidden: @escaping () -> Bool, showDevices: @escaping () -> Void) {
         guard window == nil else { return }
@@ -81,9 +82,9 @@ enum WelcomeWindow {
             model: model,
             onShowMe: { close(); showDevices() },
             onDismiss: { close() },
-            onMenuBarSettings: {
+            onMenuBarSettings: { [weak window] in
                 // Behind System Settings from here on, so it doesn't cover the switch.
-                window.level = .normal
+                window?.level = .normal
                 SystemSettingsPane.menuBar.open()
             },
             onShowInDock: { DockIcon.set(true); close(); showDevices() }
@@ -98,11 +99,21 @@ enum WelcomeWindow {
         // made in the menu bar – which changes its window's occlusion.
         occlusionObserver = NotificationCenter.default.addObserver(
             forName: NSWindow.didChangeOcclusionStateNotification, object: nil, queue: .main
-        ) { _ in
+        ) { [weak window, weak hostingView] _ in
+            guard let window, let hostingView else { return }
             let hidden = iconHidden()
             guard hidden != model.iconHidden else { return }
             model.iconHidden = hidden
-            fit(window, hostingView: hostingView, iconHidden: hidden)
+            DispatchQueue.main.async { [weak window, weak hostingView] in
+                guard let window, let hostingView else { return }
+                fit(window, hostingView: hostingView, iconHidden: hidden)
+            }
+        }
+
+        closeObserver = NotificationCenter.default.addObserver(
+            forName: NSWindow.willCloseNotification, object: window, queue: .main
+        ) { _ in
+            cleanup()
         }
 
         self.window = window
@@ -120,12 +131,21 @@ enum WelcomeWindow {
         window.setContentSize(hostingView.fittingSize)
     }
 
-    private static func close() {
+    private static func cleanup() {
         if let occlusionObserver {
             NotificationCenter.default.removeObserver(occlusionObserver)
         }
         occlusionObserver = nil
-        window?.close()
+        if let closeObserver {
+            NotificationCenter.default.removeObserver(closeObserver)
+        }
+        closeObserver = nil
         window = nil
+    }
+
+    private static func close() {
+        let closingWindow = window
+        cleanup()
+        closingWindow?.close()
     }
 }

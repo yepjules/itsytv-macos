@@ -79,7 +79,7 @@ struct ShortcutsSheetView: View {
                     }
                 }
 
-                Text("Shortcuts work while the remote is the active window. Hold esc to go Home, hold ⌫ for Control Center, hold ↩ for the context menu.")
+                Text("Shortcuts work while the remote is the active window. Hold \(RemoteShortcut.back.label) to go Home, hold \(RemoteShortcut.home.label) for Control Center, hold \(RemoteShortcut.select.label) for the context menu.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
@@ -207,9 +207,9 @@ private struct ShortcutsRemotePreview: View {
     let active: RemoteShortcut?
     let onPress: (RemoteShortcut) -> Void
 
-    private let dpadSize: CGFloat = 150
-    private let buttonSize: CGFloat = 60
-    private let gap: CGFloat = 12
+    private var dpadSize: CGFloat { RemoteLayout.dpadSize }
+    private var buttonSize: CGFloat { RemoteLayout.buttonSize }
+    private var gap: CGFloat { RemoteLayout.buttonGap }
 
     var body: some View {
         VStack(spacing: 14) {
